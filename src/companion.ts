@@ -15,6 +15,10 @@ import type NotePinPlugin from "./main";
  * note's reminder-shown property, so every device can tell a shown reminder from a missed one. After such a
  * reminder's time passes, the next start or resume sends even if nothing else changed, to ask about it.
  *
+ * When a start or resume has nothing new to send, the plugin opens vladmas-note-pin://check instead. That link
+ * carries no data and gets no reply. It wakes the app, which puts back pins and alarms that the phone's battery
+ * saver removed.
+ *
  * Per-device state lives in Obsidian's local storage for the vault, not in data.json: sync tools copy data.json
  * between devices, so another device would overwrite what this phone last sent.
  */
@@ -33,6 +37,12 @@ const AUTO_DELAY_MS = 4_000;
 const ASK_AFTER_MS = 60_000;
 /** The app remembers what it showed for 30 days; older reminders aren't asked about. */
 const ASK_WITHIN_MS = 30 * 24 * 60 * 60_000;
+/**
+ * A resume opens the check link at most this often, and a send counts as a check. Every reply from the app, and
+ * the check itself, brings Obsidian back to the foreground, so without this gap each one would start another. A
+ * start always checks.
+ */
+const CHECK_GAP_MS = 5 * 60_000;
 const TITLE_LIMIT = 60;
 const PREVIEW_LIMIT = 100;
 
@@ -105,6 +115,8 @@ export class Companion {
 	private plugin: NotePinPlugin;
 	private pending = new Map<string, PendingSend>();
 	private queued = new Set<Trigger>();
+	/** When the app was last sent anything, including a check. */
+	private contactedAt = 0;
 	private sendQueued = debounce(
 		() => {
 			// A start or resume compares the whole snapshot, so it wins over a plain change.
@@ -178,10 +190,14 @@ export class Companion {
 			// Edits only to note text wait for the next start or resume, so typing in a pinned note doesn't keep switching apps.
 			const unchanged = trigger === "change" ? acked?.structure === fingerprints.structure : acked?.full === fingerprints.full;
 			// Passed reminders are asked about on a start or resume only, like note text.
-			if (unchanged && (trigger === "change" || asking.length === 0)) return;
+			const nothingNew = unchanged && (trigger === "change" || asking.length === 0);
 			const attempt = app.loadLocalStorage(KEY_ATTEMPT) as { full: string; asking?: string; at: number } | null;
 			const same = attempt?.full === fingerprints.full && (attempt.asking ?? "") === asking.join("\n");
-			if (same && now - attempt.at < AUTO_RETRY_MS) return;
+			if (nothingNew || (same && now - attempt.at < AUTO_RETRY_MS)) {
+				// The app still gets woken, so it puts back pins and alarms the system removed.
+				if (trigger !== "change") this.check(trigger);
+				return;
+			}
 		}
 		app.saveLocalStorage(KEY_ATTEMPT, { full: fingerprints.full, asking: asking.join("\n"), at: now });
 
@@ -199,6 +215,7 @@ export class Companion {
 			timedOut: false,
 		};
 		this.pending.set(req, pending);
+		this.contactedAt = now;
 		window.setTimeout(() => {
 			if (this.pending.get(req) !== pending) return;
 			pending.timedOut = true;
@@ -206,6 +223,16 @@ export class Companion {
 			this.markAsked(pending.asking);
 		}, ACK_TIMEOUT_MS);
 		window.open(`${APP_SCHEME}://sync?${query.toString()}`);
+	}
+
+	/** Opens the check link so the app puts back what the system removed. Only for a vault the app has accepted. */
+	private check(trigger: Trigger) {
+		const now = Date.now();
+		if (trigger === "resume" && now - this.contactedAt < CHECK_GAP_MS) return;
+		if (!this.status().confirmedAt) return;
+		this.contactedAt = now;
+		const query = new URLSearchParams({ v: "1", vault: this.plugin.app.vault.getName(), token: this.token() });
+		window.open(`${APP_SCHEME}://check?${query.toString()}`);
 	}
 
 	/** The app's reply: obsidian://vladmas-note-pin?op=ack&req=…&len=…&crc=…&items=…[&shown=…][&error=…][&warning=…] */
